@@ -1,0 +1,128 @@
+name: 'Enterprise Monolithic Terraform CI/CD Pipeline'
+
+on:
+  push:
+    branches: [ "main", "master", "dev" ]
+    paths:
+      - 'environment/**'
+      - 'modules/**'
+  pull_request:
+    branches: [ "main", "master" ]
+
+env:
+  TERRAFORM_VERSION: '1.5.7'
+  WORKING_DIR: 'environment/dev'
+
+jobs:
+  # ============================================================================
+  # STAGE 1: Code Security, Secret Scanning, Linting & Cost Estimation
+  # ============================================================================
+  stage_1_security_and_linting:
+    name: '🛡️ Stage 1: Security, Linting & Cost Estimation'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: '📥 Checkout Source Code'
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      # ------------------------------------------------------------------------
+      # 1. GitLeaks (Secret Scanning)
+      # ------------------------------------------------------------------------
+      - name: '🔒 1. Secret Scanning (GitLeaks)'
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true
+
+      # ------------------------------------------------------------------------
+      # 2. TFLint (Terraform Linter)
+      # ------------------------------------------------------------------------
+      - name: '⚙️ Setup TFLint'
+        uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: v0.50.0
+
+      - name: '🧹 2. Terraform Linting (TFLint)'
+        run: |
+          cd ${{ env.WORKING_DIR }}
+          tflint --init
+          tflint --recursive
+        continue-on-error: true
+
+      # ------------------------------------------------------------------------
+      # 3. TFSec (Terraform Security Scanner)
+      # ------------------------------------------------------------------------
+      - name: '🛡️ 3. Security Analysis (TFSec)'
+        uses: aquasecurity/tfsec-action@v1.0.3
+        with:
+          working_directory: ${{ env.WORKING_DIR }}
+          soft_fail: true
+
+      # ------------------------------------------------------------------------
+      # 4. Infracost (Cloud Infrastructure Cost Estimation)
+      # ------------------------------------------------------------------------
+      - name: '⚙️ Setup Infracost'
+        uses: infracost/actions/setup@v3
+        with:
+          api-key: ${{ secrets.INFRACOST_API_KEY }}
+
+      - name: '💰 4. Cost Estimation (Infracost)'
+        run: |
+          infracost breakdown --path=${{ env.WORKING_DIR }}
+        continue-on-error: true
+
+  # ============================================================================
+  # STAGE 2: Terraform Infrastructure Operations (Init, Format, Validate, Plan)
+  # ============================================================================
+  stage_2_terraform_operations:
+    name: '🏗️ Stage 2: Terraform Operations'
+    needs: stage_1_security_and_linting
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: '📥 Checkout Source Code'
+        uses: actions/checkout@v4
+
+      - name: '⚙️ Setup Terraform'
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TERRAFORM_VERSION }}
+
+      # ------------------------------------------------------------------------
+      # 1. Terraform Format Check
+      # ------------------------------------------------------------------------
+      - name: '📐 1. Terraform Format Check (fmt)'
+        run: terraform fmt -check -recursive
+
+      # ------------------------------------------------------------------------
+      # 2. Terraform Init
+      # ------------------------------------------------------------------------
+      - name: '🚀 2. Terraform Init'
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform init
+        env:
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+
+      # ------------------------------------------------------------------------
+      # 3. Terraform Validate
+      # ------------------------------------------------------------------------
+      - name: '✅ 3. Terraform Validate'
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform validate
+
+      # ------------------------------------------------------------------------
+      # 4. Terraform Plan
+      # ------------------------------------------------------------------------
+      - name: '📋 4. Terraform Plan'
+        working-directory: ${{ env.WORKING_DIR }}
+        run: terraform plan -out=tfplan
+        env:
+          ARM_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          ARM_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          ARM_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+          ARM_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}

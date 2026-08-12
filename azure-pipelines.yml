@@ -1,0 +1,169 @@
+# ==============================================================================
+# Enterprise Monolithic Azure Landing Zone (LZ) - Azure DevOps Pipeline
+# 2-Stage Monolithic CI/CD Pipeline
+# Stage 1: Security & Governance (TFLint, TFSec, GitLeaks, Infracost)
+# Stage 2: Terraform Infrastructure Operations (Init, Format, Validate, Plan)
+# ==============================================================================
+
+trigger:
+  branches:
+    include:
+      - main
+      - master
+      - dev
+  paths:
+    include:
+      - environment/**
+      - modules/**
+
+pr:
+  branches:
+    include:
+      - main
+      - master
+
+variables:
+  - name: TERRAFORM_VERSION
+    value: '1.5.7'
+  - name: WORKING_DIR
+    value: '$(System.DefaultWorkingDirectory)/environment/dev'
+  - name: TFLINT_VERSION
+    value: 'v0.50.0'
+  - name: TFSEC_VERSION
+    value: 'v1.28.1'
+  - name: GITLEAKS_VERSION
+    value: '8.18.2'
+  - name: INFRACOST_VERSION
+    value: '0.10.x'
+
+stages:
+  # ============================================================================
+  # STAGE 1: Code Security, Secret Scanning, Linting & Cost Estimation
+  # ============================================================================
+  - stage: Security_And_Linting
+    displayName: '🛡️ Stage 1: Security, Linting & Cost Estimation'
+    jobs:
+      - job: SecurityChecks
+        displayName: 'Run Security & Quality Scanners'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            displayName: '📥 Checkout Source Code'
+
+          # --------------------------------------------------------------------
+          # 1. GitLeaks (Secret Scanning)
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 🔒 Running GitLeaks Secret Scanner ==="
+              wget -q https://github.com/gitleaks/gitleaks/releases/download/v$(GITLEAKS_VERSION)/gitleaks_$(GITLEAKS_VERSION)_linux_x64.tar.gz
+              tar -xzf gitleaks_$(GITLEAKS_VERSION)_linux_x64.tar.gz
+              sudo mv gitleaks /usr/local/bin/
+              gitleaks detect --source=. --verbose --redact || echo "##vso[task.logissue type=warning]GitLeaks found potential secrets. Please review."
+            displayName: '🔒 1. Secret Scanning (GitLeaks)'
+            continueOnError: true
+
+          # --------------------------------------------------------------------
+          # 2. TFLint (Terraform Linter)
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 🧹 Running TFLint ==="
+              curl -s https://raw.githubusercontent.com/terraform-linters/tflint/master/install_linux.sh | bash
+              cd $(WORKING_DIR)
+              tflint --init
+              tflint --recursive || echo "##vso[task.logissue type=warning]TFLint reported code formatting or best practice issues."
+            displayName: '🧹 2. Terraform Linting (TFLint)'
+            continueOnError: true
+
+          # --------------------------------------------------------------------
+          # 3. TFSec (Terraform Security Scanner)
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 🛡️ Running TFSec Security Scanner ==="
+              curl -s https://raw.githubusercontent.com/aquasecurity/tfsec/master/scripts/install_linux.sh | bash
+              tfsec $(WORKING_DIR) --soft-fail
+            displayName: '🛡️ 3. Security Analysis (TFSec)'
+            continueOnError: true
+
+          # --------------------------------------------------------------------
+          # 4. Infracost (Cloud Infrastructure Cost Estimation)
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 💰 Running Infracost Cost Analysis ==="
+              curl -fsSL https://raw.githubusercontent.com/infracost/infracost/master/scripts/install.sh | sh
+              if [ -z "$(INFRACOST_API_KEY)" ]; then
+                echo "##vso[task.logissue type=warning]INFRACOST_API_KEY is not set. Running breakdown in offline/demo mode."
+                infracost breakdown --path=$(WORKING_DIR) || true
+              else
+                infracost breakdown --path=$(WORKING_DIR) --format=json --out-file=infracost-report.json
+              fi
+            displayName: '💰 4. Cost Estimation (Infracost)'
+            env:
+              INFRACOST_API_KEY: $(INFRACOST_API_KEY)
+            continueOnError: true
+
+  # ============================================================================
+  # STAGE 2: Terraform Infrastructure Operations (Init, Format, Validate, Plan)
+  # ============================================================================
+  - stage: Terraform_Operations
+    displayName: '🏗️ Stage 2: Terraform Operations'
+    dependsOn: Security_And_Linting
+    condition: succeeded()
+    jobs:
+      - job: TerraformPlan
+        displayName: 'Execute Terraform Init, Fmt, Validate & Plan'
+        pool:
+          vmImage: 'ubuntu-latest'
+        steps:
+          - checkout: self
+            displayName: '📥 Checkout Source Code'
+
+          - task: HashiCorpTerraform@1
+            displayName: '⚙️ Install Terraform CLI'
+            inputs:
+              terraformVersion: '$(TERRAFORM_VERSION)'
+
+          # --------------------------------------------------------------------
+          # 1. Terraform Format Check
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 📐 1. Checking Terraform Formatting ==="
+              terraform fmt -check -recursive
+            displayName: '📐 1. Terraform Format Check (fmt)'
+
+          # --------------------------------------------------------------------
+          # 2. Terraform Init
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 🚀 2. Initializing Terraform Working Directory ==="
+              cd $(WORKING_DIR)
+              terraform init
+            displayName: '🚀 2. Terraform Init'
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
+
+          # --------------------------------------------------------------------
+          # 3. Terraform Validate
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== ✅ 3. Validating Terraform Configuration ==="
+              cd $(WORKING_DIR)
+              terraform validate
+            displayName: '✅ 3. Terraform Validate'
+
+          # --------------------------------------------------------------------
+          # 4. Terraform Plan
+          # --------------------------------------------------------------------
+          - script: |
+              echo "=== 📋 4. Generating Terraform Execution Plan ==="
+              cd $(WORKING_DIR)
+              terraform plan -out=tfplan
+            displayName: '📋 4. Terraform Plan'
+            env:
+              ARM_CLIENT_ID: $(ARM_CLIENT_ID)
+              ARM_CLIENT_SECRET: $(ARM_CLIENT_SECRET)
+              ARM_SUBSCRIPTION_ID: $(ARM_SUBSCRIPTION_ID)
+              ARM_TENANT_ID: $(ARM_TENANT_ID)
